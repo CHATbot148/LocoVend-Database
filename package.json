@@ -1,13 +1,28 @@
 {
   "name": "locovend-backend-api",
   "version": "1.0.0",
+  "description": "LocoVend Hyperlocal Marketplace Unified Backend API for Android, iOS, Web & Admin",
   "main": "server.js",
   "scripts": {
-    "start": "node server.js"
+    "start": "node server.js",
+    "dev": "node --watch server.js",
+    "test": "node --test",
+    "db:migrate": "node scripts/migrate.js",
+    "db:import": "node scripts/import-snapshot.js"
   },
+  "keywords": [
+    "locovend",
+    "marketplace",
+    "api",
+    "ecommerce"
+  ],
+  "author": "LocoVend Team",
+  "license": "ISC",
   "dependencies": {
     "cors": "^2.8.5",
+    "dotenv": "^16.4.5",
     "express": "^4.19.2",
-    "uuid": "^9.0.1"
+    "pg": "^8.13.1",
+    "uuid": "^11.1.1"
   }
 }
