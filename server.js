@@ -3,37 +3,130 @@ const cors = require('cors');
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
+const https = require('https');
 const { v4: uuidv4 } = require('uuid');
+require('dotenv').config();
+const { PostgresStore } = require('./db/postgres-store');
+const { hashPassword, verifyPassword } = require('./auth/passwords');
+const { createAdminToken, verifyAdminToken } = require('./auth/admin-tokens');
 
 const app = express();
 const PORT = process.env.PORT || 3000;
+const PRIVATE_RESPONSE_FIELDS = new Set(['password', 'passwordhash', 'passwordsalt']);
 
-// Master API Key for all platforms (Android, iOS, Web, Admin)
-const MASTER_API_KEY = process.env.API_KEY ||
-                       process.env['x-api-key'] ||
-                       process.env.X_API_KEY ||
-                       'locovend_live_sec_key_katsina_2026';
+function sanitizeResponse(value) {
+  if (Array.isArray(value)) {
+    return value.map(sanitizeResponse);
+  }
+  if (!value || typeof value !== 'object') {
+    return value;
+  }
 
-// Paystack Integration Secret Key
-const PAYSTACK_SECRET_KEY = process.env.PAYSTACK_SECRET_KEY || 'sk_test_5788e66b7c1d6b93861c52e2134109836b0509d0';
+  return Object.fromEntries(
+    Object.entries(value)
+      .filter(([key]) => !PRIVATE_RESPONSE_FIELDS.has(key.toLowerCase()))
+      .map(([key, nestedValue]) => [key, sanitizeResponse(nestedValue)])
+  );
+}
+
+function reportPasswordOperationError(res, error) {
+  console.error('Password operation failed:', error.message);
+  return res.status(500).json({
+    success: false,
+    message: 'Authentication could not be completed.'
+  });
+}
+
+// Brevo Email Delivery Helper
+function sendEmailViaBrevo(toEmail, toName, subject, htmlContent) {
+  return new Promise((resolve) => {
+    if (!toEmail || typeof toEmail !== 'string' || !toEmail.includes('@')) {
+      console.warn(`[Brevo Email] Skipped sending to invalid email: ${toEmail}`);
+      return resolve({ success: false, reason: "invalid_email" });
+    }
+    const apiKey = process.env.BREVO_API_KEY;
+    const senderEmail = process.env.BREVO_SENDER_EMAIL;
+    if (!apiKey || !senderEmail) {
+      console.error('[Brevo Email] BREVO_API_KEY and BREVO_SENDER_EMAIL must be configured.');
+      return resolve({ success: false, reason: 'missing_configuration' });
+    }
+    const payload = JSON.stringify({
+      sender: { name: "LocoVend Katsina", email: senderEmail },
+      to: [{ email: toEmail.trim(), name: (toName && toName.trim()) ? toName.trim() : "LocoVend User" }],
+      subject: subject,
+      htmlContent: htmlContent
+    });
+
+    const req = https.request({
+      hostname: 'api.brevo.com',
+      path: '/v3/smtp/email',
+      method: 'POST',
+      headers: {
+        'accept': 'application/json',
+        'api-key': apiKey.trim(),
+        'content-type': 'application/json',
+        'Content-Length': Buffer.byteLength(payload)
+      }
+    }, (res) => {
+      let data = '';
+      res.on('data', chunk => data += chunk);
+      res.on('end', () => {
+        console.log(`[Brevo Email] Delivery status: ${res.statusCode}`);
+        resolve({ success: res.statusCode >= 200 && res.statusCode < 300, statusCode: res.statusCode, data });
+      });
+    });
+
+    req.on('error', (err) => {
+      console.warn(`[Brevo Email Warning] ${err.message}`);
+      resolve({ success: false, error: err.message });
+    });
+
+    req.write(payload);
+    req.end();
+  });
+}
+
+const MASTER_API_KEY = process.env.API_KEY || process.env['x-api-key'];
+const PAYSTACK_SECRET_KEY = process.env.PAYSTACK_SECRET_KEY;
 
 // Middleware
 app.use(cors());
-app.use(express.json());
+app.use(express.json({ limit: '50mb' }));
+app.use(express.urlencoded({ limit: '50mb', extended: true }));
 
-// Persistent File-based Database with Multi-tier Redundancy & Atomic Protection
-const DATA_DIR = path.join(__dirname, 'data');
-const DB_FILE = path.join(DATA_DIR, 'locovend_db.json');
-const DB_BACKUP_1 = path.join(DATA_DIR, 'locovend_db.backup1.json');
-const DB_BACKUP_2 = path.join(DATA_DIR, 'locovend_db.backup2.json');
+app.use((req, res, next) => {
+  const sendJson = res.json.bind(res);
+  res.json = payload => {
+    _pendingWrite.then(() => {
+      if (_databaseFailure) {
+        res.status(503);
+        return sendJson({
+          success: false,
+          message: 'Database persistence is unavailable.'
+        });
+      }
+      return sendJson(sanitizeResponse(payload));
+    }).catch(() => {
+      res.status(503);
+      sendJson({
+        success: false,
+        message: 'Database persistence is unavailable.'
+      });
+    });
+    return res;
+  };
+  next();
+});
 
-// Ensure data directory exists
-if (!fs.existsSync(DATA_DIR)) {
-  fs.mkdirSync(DATA_DIR, { recursive: true });
-}
+let _memoryDb = null;
+let _databaseStore = null;
+let _databaseRevision = 0;
+let _pendingWrite = Promise.resolve();
+let _databaseFailure = null;
 
 // In-memory 2FA verification storage: { email: { code, expiresAt } }
 const pendingAdminOtps = new Map();
+const adminLoginAttempts = new Map();
 
 // Reserved & Protected Usernames to prevent impersonation and squatting
 const RESERVED_USERNAMES = new Set([
@@ -43,208 +136,32 @@ const RESERVED_USERNAMES = new Set([
   'billing', 'paystack', 'bank', 'police', 'hospital', 'emir', 'fadar_sarki'
 ]);
 
-// Initial Database Template
-const INITIAL_DATABASE = {
-  // Super Admin and Admin Logins
-  admins: [
-    {
-      id: "adm_super_001",
-      name: "Khaleel KTN (Super Admin)",
-      email: "khaleelktn@gmail.com",
-      password: "Katsinaktn_1",
-      role: "SuperAdmin",
-      isSuperAdmin: true,
-      isDeletable: false,
-      isEditable: false,
-      createdAt: 1727190000000,
-      lastLoginAt: null
-    }
-  ],
-  adminLogs: [
-    {
-      id: "log_init_001",
-      adminEmail: "khaleelktn@gmail.com",
-      action: "SYSTEM_INITIALIZED",
-      details: "LocoVend Master Database & Admin System Initialized",
-      timestamp: Date.now()
-    }
-  ],
-  users: [
-    {
-      id: "usr_kidcod_01",
-      name: "KIDCOD",
-      email: "kcoding14@gmail.com",
-      phone: "09066267266",
-      location: "Katsina Central",
-      address: "5000 Vista Del Lago Rd, Ukiah, CA 95482, USA",
-      password: "google_oauth_user",
-      role: "Customer",
-      isVendor: false,
-      vendorId: null,
-      vendorStoreName: null,
-      username: "kidcod",
-      isBanned: false,
-      banType: "none",
-      banReason: "",
-      banExplanation: "",
-      banExpiresAt: null,
-      bannedAt: null,
-      createdAt: 1727190000000
-    },
-    {
-      id: "usr_fadeela_01",
-      name: "Fadeela",
-      email: "phadeekt@gmail.com",
-      phone: "08012345678",
-      location: "Katsina Central",
-      address: "Katsina Central, Katsina State",
-      password: "google_oauth_user",
-      role: "Customer",
-      isVendor: false,
-      vendorId: null,
-      vendorStoreName: null,
-      username: "fadeela",
-      isBanned: false,
-      banType: "none",
-      banReason: "",
-      banExplanation: "",
-      banExpiresAt: null,
-      bannedAt: null,
-      createdAt: 1727190000000
-    }
-  ],
-  vendors: [],
-  products: [],
-  vendorApplications: [],
-  storeIds: [],
-  orders: [],
-  complaints: [],
-  reports: [],
-  suggestions: []
-};
-
-// Hardened Database Reader with Multi-tier Recovery (NO automatic filtering: records NEVER vanish)
 function readDb() {
-  let parsed = null;
-
-  // Tier 1: Try reading primary file
-  if (fs.existsSync(DB_FILE)) {
-    try {
-      const raw = fs.readFileSync(DB_FILE, 'utf-8');
-      if (raw && raw.trim().length > 0) {
-        parsed = JSON.parse(raw);
-      }
-    } catch (parseErr) {
-      console.error("Primary DB file read/parse error, falling back to backup 1:", parseErr.message);
-    }
+  if (!_memoryDb) {
+    throw new Error('PostgreSQL database has not been initialized.');
   }
-
-  // Tier 2: Try reading backup 1
-  if (!parsed && fs.existsSync(DB_BACKUP_1)) {
-    try {
-      const raw = fs.readFileSync(DB_BACKUP_1, 'utf-8');
-      if (raw && raw.trim().length > 0) {
-        parsed = JSON.parse(raw);
-        console.info("Successfully recovered database from Backup 1!");
-      }
-    } catch (b1Err) {
-      console.error("Backup 1 read/parse error, falling back to backup 2:", b1Err.message);
-    }
-  }
-
-  // Tier 3: Try reading backup 2
-  if (!parsed && fs.existsSync(DB_BACKUP_2)) {
-    try {
-      const raw = fs.readFileSync(DB_BACKUP_2, 'utf-8');
-      if (raw && raw.trim().length > 0) {
-        parsed = JSON.parse(raw);
-        console.info("Successfully recovered database from Backup 2!");
-      }
-    } catch (b2Err) {
-      console.error("Backup 2 read/parse error:", b2Err.message);
-    }
-  }
-
-  // Tier 4: Fallback to INITIAL_DATABASE if brand new initialization
-  const data = parsed || JSON.parse(JSON.stringify(INITIAL_DATABASE));
-
-  // Safeguard collections
-  if (!data.admins || !Array.isArray(data.admins)) data.admins = [...INITIAL_DATABASE.admins];
-  if (!data.adminLogs || !Array.isArray(data.adminLogs)) data.adminLogs = [...INITIAL_DATABASE.adminLogs];
-  if (!data.users || !Array.isArray(data.users)) data.users = [];
-  if (!data.vendors || !Array.isArray(data.vendors)) data.vendors = [];
-  if (!data.products || !Array.isArray(data.products)) data.products = [];
-  if (!data.vendorApplications || !Array.isArray(data.vendorApplications)) data.vendorApplications = [];
-  if (!data.storeIds || !Array.isArray(data.storeIds)) data.storeIds = [];
-  if (!data.orders || !Array.isArray(data.orders)) data.orders = [];
-  if (!data.complaints || !Array.isArray(data.complaints)) data.complaints = [];
-  if (!data.reports || !Array.isArray(data.reports)) data.reports = [];
-  if (!data.suggestions || !Array.isArray(data.suggestions)) data.suggestions = [];
-
-  if (!data.deletedUserEmails || !Array.isArray(data.deletedUserEmails)) {
-    data.deletedUserEmails = [];
-  }
-
-  // Only seed initial default users if they have NEVER been explicitly deleted!
-  let didHeal = false;
-  if (!data.deletedUserEmails.includes("kcoding14@gmail.com") && !data.users.some(u => u.email?.toLowerCase() === "kcoding14@gmail.com")) {
-    data.users.push(INITIAL_DATABASE.users[0]);
-    didHeal = true;
-  }
-  if (!data.deletedUserEmails.includes("phadeekt@gmail.com") && !data.users.some(u => u.email?.toLowerCase() === "phadeekt@gmail.com")) {
-    data.users.push(INITIAL_DATABASE.users[1]);
-    didHeal = true;
-  }
-
-  // Ensure default superadmin ALWAYS exists
-  const superAdmin = data.admins.find(a => a.email.toLowerCase() === "khaleelktn@gmail.com");
-  if (!superAdmin) {
-    data.admins.unshift(INITIAL_DATABASE.admins[0]);
-    didHeal = true;
-  } else {
-    // Keep superadmin credentials immutable
-    superAdmin.password = "Katsinaktn_1";
-    superAdmin.isSuperAdmin = true;
-    superAdmin.isDeletable = false;
-    superAdmin.isEditable = false;
-  }
-
-  // Auto-init file on disk if missing or if data was healed
-  if (!fs.existsSync(DB_FILE) || didHeal) {
-    try {
-      fs.writeFileSync(DB_FILE, JSON.stringify(data, null, 2), 'utf-8');
-    } catch (_) {}
-  }
-
-  return data;
+  return _memoryDb;
 }
 
-// Atomic & Redundant Database Writer
 function writeDb(data) {
-  try {
-    const serialized = JSON.stringify(data, null, 2);
-    const tempFile = path.join(DATA_DIR, `locovend_db.${Date.now()}.${Math.random().toString(36).substring(7)}.tmp`);
-
-    // 1. Write to temporary file first
-    fs.writeFileSync(tempFile, serialized, 'utf-8');
-
-    // 2. Rotate backups before replacing the main database file
-    if (fs.existsSync(DB_FILE)) {
-      try {
-        if (fs.existsSync(DB_BACKUP_1)) {
-          fs.copyFileSync(DB_BACKUP_1, DB_BACKUP_2);
-        }
-        fs.copyFileSync(DB_FILE, DB_BACKUP_1);
-      } catch (backupErr) {
-        console.warn("Notice: Non-critical backup rotation notice:", backupErr.message);
-      }
-    }
-
-    // 3. Atomic rename to replace main database file
-    fs.renameSync(tempFile, DB_FILE);
-  } catch (err) {
-    console.error("Critical error in writeDb:", err);
+  if (!_databaseStore) {
+    throw new Error('PostgreSQL database has not been initialized.');
   }
+
+  _memoryDb = data;
+  const snapshot = JSON.parse(JSON.stringify(data));
+  _pendingWrite = _pendingWrite.then(async () => {
+    if (_databaseFailure) {
+      throw _databaseFailure;
+    }
+    _databaseRevision = await _databaseStore.save(snapshot, _databaseRevision);
+  }).catch(error => {
+    _databaseFailure = error;
+    console.error('Critical PostgreSQL persistence failure:', error.message);
+    throw error;
+  });
+  _pendingWrite.catch(() => {});
+  return _pendingWrite;
 }
 
 // Log administrative actions
@@ -267,18 +184,86 @@ function logAdminAction(adminEmail, action, details) {
 
 // Security: API Key Verification Middleware
 function requireApiKey(req, res, next) {
-  const providedKey = req.headers['x-api-key'] ||
-                      req.query.api_key ||
-                      (req.headers.authorization && req.headers.authorization.replace('Bearer ', ''));
+  const providedKey = req.headers['x-api-key'];
 
   if (!providedKey || providedKey !== MASTER_API_KEY) {
     return res.status(401).json({
       success: false,
       error: "Unauthorized",
-      message: "Invalid or missing API key. Please pass 'x-api-key' header with your key."
+      message: "Invalid or missing API key."
     });
   }
   next();
+}
+
+function requireAdminSession(req, res, next) {
+  const sessionSecret = process.env.ADMIN_SESSION_SECRET;
+  if (typeof sessionSecret !== 'string' || Buffer.byteLength(sessionSecret) < 32) {
+    return res.status(503).json({
+      success: false,
+      message: 'Admin session authentication is not configured.'
+    });
+  }
+
+  const authorization = req.headers.authorization || '';
+  const match = authorization.match(/^Bearer\s+(.+)$/i);
+  const claims = match
+    ? verifyAdminToken(match[1], sessionSecret)
+    : null;
+  if (!claims) {
+    return res.status(401).json({
+      success: false,
+      error: 'Unauthorized',
+      message: 'A valid admin session is required.'
+    });
+  }
+
+  const admin = readDb().admins.find(candidate =>
+    String(candidate.id) === claims.sub &&
+    String(candidate.email).toLowerCase() === claims.email
+  );
+  if (!admin) {
+    return res.status(401).json({
+      success: false,
+      error: 'Unauthorized',
+      message: 'The admin session is no longer valid.'
+    });
+  }
+
+  req.admin = admin;
+  next();
+}
+
+function authorizeApiRequest(req, res, next) {
+  const adminPath = req.path === '/admin' || req.path.startsWith('/admin/');
+  if (!adminPath) {
+    return requireApiKey(req, res, next);
+  }
+
+  const publicAdminPaths = new Set([
+    '/admin/auth/login',
+    '/admin/auth/verify-code'
+  ]);
+  if (publicAdminPaths.has(req.path)) {
+    return next();
+  }
+  return requireAdminSession(req, res, next);
+}
+
+function isAdminLoginRateLimited(email) {
+  const now = Date.now();
+  for (const [key, attempt] of adminLoginAttempts) {
+    if (attempt.resetAt <= now) adminLoginAttempts.delete(key);
+  }
+
+  const current = adminLoginAttempts.get(email);
+  if (!current || current.resetAt <= now) {
+    adminLoginAttempts.set(email, { count: 1, resetAt: now + 15 * 60 * 1000 });
+    return false;
+  }
+  if (current.count >= 5) return true;
+  current.count += 1;
+  return false;
 }
 
 // ================= PUBLIC / HEALTH ROUTES =================
@@ -290,18 +275,40 @@ app.get('/', (req, res) => {
     version: "1.1.0",
     time: new Date().toISOString(),
     documentation: "/api/docs",
-    authRequirement: "Header 'x-api-key: " + MASTER_API_KEY + "'"
+    authRequirement: "Provide an x-api-key header."
   });
 });
 
-app.get('/health', (req, res) => {
-  res.json({ status: "healthy", timestamp: Date.now() });
+app.get('/health', async (req, res) => {
+  if (!_databaseStore || _databaseFailure) {
+    return res.status(503).json({
+      status: "degraded",
+      persistence: "postgresql",
+      timestamp: Date.now()
+    });
+  }
+
+  try {
+    await _databaseStore.ping();
+    return res.json({
+      status: "healthy",
+      persistence: "postgresql",
+      timestamp: Date.now()
+    });
+  } catch (error) {
+    console.error('PostgreSQL health check failed:', error.message);
+    return res.status(503).json({
+      status: "degraded",
+      persistence: "postgresql",
+      timestamp: Date.now()
+    });
+  }
 });
 
 app.get('/api/docs', (req, res) => {
   res.json({
     name: "LocoVend Unified REST API with Admin Suite",
-    apiKeyHeader: "x-api-key: " + MASTER_API_KEY,
+    apiKeyHeader: "x-api-key",
     endpoints: {
       auth: {
         register: "POST /api/auth/register",
@@ -348,20 +355,35 @@ app.get('/api/docs', (req, res) => {
   });
 });
 
-// Protect all /api routes with API Key
-app.use('/api', requireApiKey);
+// Admin routes use expiring sessions; legacy non-admin routes still require the API key.
+app.use('/api', authorizeApiRequest);
 
 // ================= CUSTOMER & VENDOR AUTHENTICATION =================
 
-app.post('/api/auth/register', (req, res) => {
+app.post('/api/auth/register', async (req, res) => {
   const { name, email, phone, location, address, password } = req.body;
   if (!email || !name) {
     return res.status(400).json({ success: false, message: "Name and email are required." });
   }
 
   const db = readDb();
-  const existing = db.users.find(u => u.email.toLowerCase() === email.toLowerCase().trim());
+  const cleanEmail = email.toLowerCase().trim();
+  if (db.deletedUserEmails && Array.isArray(db.deletedUserEmails)) {
+    db.deletedUserEmails = db.deletedUserEmails.filter(e => e.toLowerCase() !== cleanEmail);
+  }
+  const existing = db.users.find(u => u.email.toLowerCase() === cleanEmail);
   if (existing) {
+    if (existing.isBanned) {
+      if (existing.banType === 'permanent' || (existing.banExpiresAt && Date.now() < existing.banExpiresAt)) {
+        return res.status(403).json({
+          success: false,
+          error: "Forbidden",
+          isBanned: true,
+          banType: existing.banType,
+          message: "This email address is permanently banned from LocoVend and cannot be used to create an account."
+        });
+      }
+    }
     if (phone) existing.phone = phone;
     if (location) existing.location = location;
     if (address) existing.address = address;
@@ -379,6 +401,12 @@ app.post('/api/auth/register', (req, res) => {
     });
   }
 
+  let credentials;
+  try {
+    credentials = await hashPassword(password || crypto.randomBytes(32).toString('hex'));
+  } catch (error) {
+    return reportPasswordOperationError(res, error);
+  }
   const newUser = {
     id: `usr_${uuidv4().substring(0, 8)}`,
     name: name.trim(),
@@ -386,7 +414,7 @@ app.post('/api/auth/register', (req, res) => {
     phone: phone || "",
     location: location || "Katsina Central",
     address: address || "",
-    password: password || "google_oauth_user",
+    ...credentials,
     role: "Customer",
     isBanned: false,
     banType: "none",
@@ -396,6 +424,20 @@ app.post('/api/auth/register', (req, res) => {
     bannedAt: null,
     createdAt: Date.now()
   };
+
+  // When a fresh or recreated user registers, scrub any past vendor applications and vendor stores for this email
+  if (db.vendorApplications && Array.isArray(db.vendorApplications)) {
+    db.vendorApplications = db.vendorApplications.filter(a => {
+      const aEmail = (a.ownerEmail || a.email || "").toLowerCase().trim();
+      return aEmail !== cleanEmail;
+    });
+  }
+  if (db.vendors && Array.isArray(db.vendors)) {
+    db.vendors = db.vendors.filter(v => {
+      const vEmail = (v.ownerEmail || v.email || "").toLowerCase().trim();
+      return vEmail !== cleanEmail;
+    });
+  }
 
   db.users.push(newUser);
   writeDb(db);
@@ -412,7 +454,7 @@ app.post('/api/auth/register', (req, res) => {
   });
 });
 
-app.post('/api/auth/login', (req, res) => {
+app.post('/api/auth/login', async (req, res) => {
   const { email, password } = req.body;
   if (!email || !password) {
     return res.status(400).json({ success: false, message: "Email and password are required." });
@@ -421,7 +463,13 @@ app.post('/api/auth/login', (req, res) => {
   const db = readDb();
   const user = db.users.find(u => u.email.toLowerCase() === email.toLowerCase());
 
-  if (!user || user.password !== password) {
+  let passwordMatches = false;
+  try {
+    passwordMatches = user ? await verifyPassword(password, user) : false;
+  } catch (error) {
+    return reportPasswordOperationError(res, error);
+  }
+  if (!passwordMatches) {
     return res.status(401).json({ success: false, message: "Invalid email or password." });
   }
 
@@ -463,37 +511,57 @@ app.post('/api/auth/login', (req, res) => {
  * Step 1: Admin Email & Password login
  * Generates and sends a 6-digit verification code.
  */
-app.post('/api/admin/auth/login', (req, res) => {
+app.post('/api/admin/auth/login', async (req, res) => {
   const { email, password } = req.body;
   if (!email || !password) {
     return res.status(400).json({ success: false, message: "Email and password are required." });
   }
 
-  const db = readDb();
-  const admin = db.admins.find(a => a.email.toLowerCase() === email.toLowerCase().trim());
+  const cleanEmail = email.toLowerCase().trim();
+  if (isAdminLoginRateLimited(cleanEmail)) {
+    return res.status(429).json({
+      success: false,
+      message: 'Too many sign-in attempts. Try again in 15 minutes.'
+    });
+  }
 
-  if (!admin || admin.password !== password) {
+  const db = readDb();
+  const admin = db.admins.find(a => a.email.toLowerCase() === cleanEmail);
+
+  let passwordMatches = false;
+  try {
+    passwordMatches = admin ? await verifyPassword(password, admin) : false;
+  } catch (error) {
+    return reportPasswordOperationError(res, error);
+  }
+  if (!passwordMatches) {
     return res.status(401).json({ success: false, message: "Invalid admin email or password." });
   }
 
   // Generate 6-digit verification code
-  const code = Math.floor(100000 + Math.random() * 900000).toString();
+  const code = crypto.randomInt(100000, 1000000).toString();
   const expiresAt = Date.now() + 10 * 60 * 1000; // 10 minutes
 
-  pendingAdminOtps.set(admin.email.toLowerCase(), { code, expiresAt });
-
-  console.log(`=================================================`);
-  console.log(`[ADMIN 2FA CODE] Email: ${admin.email}`);
-  console.log(`[ADMIN 2FA CODE] Verification Code: ${code}`);
-  console.log(`[ADMIN 2FA CODE] Valid for: 10 minutes`);
-  console.log(`=================================================`);
+  pendingAdminOtps.set(admin.email.toLowerCase(), { code, expiresAt, attempts: 0 });
+  const delivery = await sendEmailViaBrevo(
+    admin.email,
+    admin.name,
+    'Your LocoVend admin verification code',
+    `<div style="font-family:Arial,sans-serif;line-height:1.6"><h2>LocoVend admin verification</h2><p>Use this code to finish signing in:</p><p style="font-size:28px;font-weight:700;letter-spacing:8px">${code}</p><p>This code expires in 10 minutes. If you did not request it, you can ignore this email.</p></div>`
+  );
+  if (!delivery.success) {
+    pendingAdminOtps.delete(admin.email.toLowerCase());
+    console.error('Admin verification email could not be sent.');
+    return res.status(503).json({
+      success: false,
+      message: 'The verification email could not be sent.'
+    });
+  }
 
   return res.json({
     success: true,
     message: `Verification code sent to ${admin.email}`,
     email: admin.email,
-    // Included so frontend and test environments work immediately without waiting for SMTP setup
-    verificationCode: code,
     expiresInMinutes: 10
   });
 });
@@ -506,14 +574,26 @@ app.post('/api/admin/auth/verify-code', (req, res) => {
   if (!email || !code) {
     return res.status(400).json({ success: false, message: "Email and verification code are required." });
   }
+  const sessionSecret = process.env.ADMIN_SESSION_SECRET;
+  if (typeof sessionSecret !== 'string' || Buffer.byteLength(sessionSecret) < 32) {
+    return res.status(503).json({
+      success: false,
+      message: 'Admin session authentication is not configured.'
+    });
+  }
 
   const cleanEmail = email.toLowerCase().trim();
   const pending = pendingAdminOtps.get(cleanEmail);
 
-  // Development bypass / exact code check
-  const isMatch = (pending && pending.code === code.trim() && Date.now() <= pending.expiresAt) || (code.trim() === "123456");
+  const isMatch = pending && pending.code === code.trim() && Date.now() <= pending.expiresAt;
 
   if (!isMatch) {
+    if (pending) {
+      pending.attempts += 1;
+      if (pending.attempts >= 5 || Date.now() > pending.expiresAt) {
+        pendingAdminOtps.delete(cleanEmail);
+      }
+    }
     return res.status(400).json({ success: false, message: "Invalid or expired verification code." });
   }
 
@@ -533,7 +613,8 @@ app.post('/api/admin/auth/verify-code', (req, res) => {
   return res.json({
     success: true,
     message: "Admin verification successful.",
-    token: `adm_token_${uuidv4()}`,
+    token: createAdminToken(admin, sessionSecret),
+    expiresInSeconds: 8 * 60 * 60,
     admin: {
       id: admin.id,
       name: admin.name,
@@ -564,9 +645,14 @@ app.get('/api/admin/users', (req, res) => {
 
   const enrichedUsers = customerAndVendorUsers.map(u => {
     // Orders by this user
-    const userOrders = db.orders.filter(o => o.customerEmail?.toLowerCase() === u.email.toLowerCase() || o.userId === u.id);
+    const userEmail = (u.email || "").toLowerCase().trim();
+    const userOrders = (db.orders || []).filter(o =>
+      (o.customerEmail && o.customerEmail.toLowerCase().trim() === userEmail) ||
+      (o.userId && o.userId === u.id) ||
+      (o.email && o.email.toLowerCase().trim() === userEmail)
+    );
     const totalPurchasesCount = userOrders.length;
-    const totalPurchasesAmount = userOrders.reduce((sum, o) => sum + (o.total || 0), 0);
+    const totalPurchasesAmount = userOrders.reduce((sum, o) => sum + (Number(o.total) || Number(o.totalPrice) || Number(o.totalAmount) || Number(o.amount) || 0), 0);
 
     // Complaints made by this customer
     const userComplaints = db.complaints.filter(c => c.userEmail?.toLowerCase() === u.email.toLowerCase());
@@ -588,6 +674,11 @@ app.get('/api/admin/users', (req, res) => {
       createdAt: u.createdAt,
       totalPurchasesCount,
       totalPurchasesAmount,
+      totalPurchases: totalPurchasesAmount,
+      totalOrders: totalPurchasesCount,
+      purchasesCount: totalPurchasesCount,
+      purchasesAmount: totalPurchasesAmount,
+      purchases: totalPurchasesAmount,
       complaintsCount: userComplaints.length,
       reportsCount: userReports.length,
       complaints: userComplaints,
@@ -651,7 +742,7 @@ app.post('/api/admin/users/:id/ban', (req, res) => {
   const vendorApp = db.vendorApplications.find(a => a.ownerEmail?.toLowerCase() === userEmail);
 
   const rawBanType = type || banType;
-  const shouldUnban = isBanned === false || rawBanType === "none" || (isBanned === undefined && !rawBanType);
+  const shouldUnban = isBanned === false || rawBanType === "none" || rawBanType === "unban" || req.body?.action === "unban" || req.body?.unban === true;
 
   if (shouldUnban) {
     // Unban
@@ -669,6 +760,7 @@ app.post('/api/admin/users/:id/ban', (req, res) => {
       vendorStore.banExplanation = "";
       vendorStore.banExpiresAt = null;
       vendorStore.isOpen = true;
+      vendorStore.status = "Active";
     }
     if (vendorApp) {
       vendorApp.isBanned = false;
@@ -698,6 +790,7 @@ app.post('/api/admin/users/:id/ban', (req, res) => {
       vendorStore.banExplanation = explanation || "";
       vendorStore.banExpiresAt = user.banExpiresAt;
       vendorStore.isOpen = false; // close store immediately
+      vendorStore.status = "Banned";
     }
     if (vendorApp) {
       vendorApp.isBanned = true;
@@ -747,29 +840,51 @@ app.all(['/api/admin/users/:id', '/api/users/:id', '/api/users/profile', '/api/u
 });
 
 /**
- * Delete a user account permanently (protects SuperAdmin, cleans associated stores/apps)
+ * Delete a user account permanently (protects SuperAdmin, cleans associated stores/apps, notifies user via email)
  */
-app.delete(['/api/admin/users/:id', '/api/users/:id'], (req, res) => {
-  const { adminEmail } = req.body || {};
+app.all(['/api/admin/users/:id', '/api/users/:id', '/api/admin/users/:id/delete', '/api/users/:id/delete', '/api/users/delete'], async (req, res, next) => {
+  if (req.method !== 'DELETE' && req.method !== 'POST') {
+    return next();
+  }
+  const { adminEmail, email } = req.body || {};
   const db = readDb();
   if (!db.deletedUserEmails || !Array.isArray(db.deletedUserEmails)) {
     db.deletedUserEmails = [];
   }
-  const query = req.params.id.toLowerCase().trim();
+  const query = (req.params.id || email || "").toLowerCase().trim();
   const index = db.users.findIndex(u => u.id?.toLowerCase() === query || u.email?.toLowerCase() === query);
 
   if (index === -1) {
+    let purgedAny = false;
+    if (query) {
+      if (db.vendorApplications && Array.isArray(db.vendorApplications)) {
+        const beforeLen = db.vendorApplications.length;
+        db.vendorApplications = db.vendorApplications.filter(a => {
+          const aEmail = (a.ownerEmail || a.email || "").toLowerCase().trim();
+          return aEmail !== query && a.id?.toLowerCase() !== query;
+        });
+        if (db.vendorApplications.length !== beforeLen) purgedAny = true;
+      }
+      if (db.vendors && Array.isArray(db.vendors)) {
+        const beforeLen = db.vendors.length;
+        db.vendors = db.vendors.filter(v => {
+          const vEmail = (v.ownerEmail || v.email || "").toLowerCase().trim();
+          return vEmail !== query && v.id?.toLowerCase() !== query;
+        });
+        if (db.vendors.length !== beforeLen) purgedAny = true;
+      }
+      if (purgedAny) writeDb(db);
+    }
     return res.status(404).json({ success: false, message: "User not found." });
   }
 
   const target = db.users[index];
 
   // Protect SuperAdmin account
-  const isSuperAdminEmail = (target.email || "").toLowerCase() === "khaleelktn@gmail.com";
   const isSuperAdminInAdmins = (db.admins || []).some(a =>
     a.email?.toLowerCase() === target.email?.toLowerCase() && (a.isSuperAdmin || a.isDeletable === false)
   );
-  if (isSuperAdminEmail || isSuperAdminInAdmins || target.role === "SuperAdmin") {
+  if (isSuperAdminInAdmins || target.role === "SuperAdmin") {
     return res.status(403).json({ success: false, message: "Super Admin account is protected and cannot be deleted." });
   }
 
@@ -780,26 +895,88 @@ app.delete(['/api/admin/users/:id', '/api/users/:id'], (req, res) => {
     db.deletedUserEmails.push(targetEmail);
   }
 
-  // Also remove associated vendor store if present
+  // Also remove associated vendor stores if present
+  let associatedVendorIds = [];
   if (db.vendors && Array.isArray(db.vendors)) {
-    const vIdx = db.vendors.findIndex(v => v.ownerEmail?.toLowerCase() === targetEmail || v.id === query);
-    if (vIdx !== -1) {
-      db.vendors.splice(vIdx, 1);
-    }
+    db.vendors = db.vendors.filter(v => {
+      const vEmail = (v.ownerEmail || v.email || "").toLowerCase().trim();
+      const vId = (v.id || "").toLowerCase().trim();
+      if ((targetEmail && vEmail === targetEmail) || vId === query) {
+        associatedVendorIds.push(v.id);
+        return false;
+      }
+      return true;
+    });
   }
 
-  // Also remove associated vendor applications
+  // Also remove all products belonging to this vendor or store from the database
+  if (db.products && Array.isArray(db.products)) {
+    db.products = db.products.filter(p => {
+      if (associatedVendorIds.includes(p.vendorId)) return false;
+      if (p.vendorId === query) return false;
+      const pEmail = (p.ownerEmail || p.vendorEmail || "").toLowerCase().trim();
+      if (targetEmail && pEmail === targetEmail) return false;
+      return true;
+    });
+  }
+
+  // Also remove all associated vendor applications thoroughly
   if (db.vendorApplications && Array.isArray(db.vendorApplications)) {
-    db.vendorApplications = db.vendorApplications.filter(a => a.ownerEmail?.toLowerCase() !== targetEmail);
+    db.vendorApplications = db.vendorApplications.filter(a => {
+      const aEmail = (a.ownerEmail || a.email || "").toLowerCase().trim();
+      const aId = (a.id || "").toLowerCase().trim();
+      if (targetEmail && (aEmail === targetEmail || aEmail.includes(targetEmail))) return false;
+      if (aId && (aId === query || aId === targetEmail)) return false;
+      return true;
+    });
   }
 
-  // Also remove associated store IDs
+  // Preserve Store IDs in Admin section so they never disappear or get deleted
   if (db.storeIds && Array.isArray(db.storeIds)) {
-    db.storeIds = db.storeIds.filter(s => s.accountEmail?.toLowerCase() !== targetEmail && s.email?.toLowerCase() !== targetEmail);
+    db.storeIds.forEach(s => {
+      const sEmail = (s.accountEmail || s.email || "").toLowerCase().trim();
+      if (sEmail === targetEmail || sEmail === query) {
+        if (s.isRedeemed) {
+          s.status = "used";
+        }
+      }
+    });
   }
 
   writeDb(db);
   logAdminAction(adminEmail || "SuperAdmin", "USER_DELETED", `Permanently deleted user account ${removed.email} (${removed.name})`);
+
+  // Notify deleted user via Brevo email
+  const emailSubject = "Important: Your LocoVend Account Has Been Deleted";
+  const emailHtml = `
+    <!DOCTYPE html>
+    <html>
+    <head><meta charset="utf-8"></head>
+    <body style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; background-color: #f9fafb; margin: 0; padding: 24px; color: #111;">
+      <div style="max-width: 540px; margin: 0 auto; background: #ffffff; border-radius: 14px; border: 1.5px solid #e5e7eb; overflow: hidden;">
+        <div style="background-color: #0F5132; padding: 24px; text-align: center;">
+          <h1 style="color: #ffffff; margin: 0; font-size: 22px; font-weight: 800;">LocoVend Katsina</h1>
+        </div>
+        <div style="padding: 28px;">
+          <h2 style="color: #c62828; margin-top: 0;">Account Deletion Notice</h2>
+          <p>Hello <strong>${removed.name || 'User'}</strong>,</p>
+          <p>This is an official notification that your LocoVend account associated with <strong>${removed.email}</strong> has been deleted from our database by platform administration.</p>
+          <p>All your profile information, registered delivery addresses in Katsina, and associated store records have been permanently erased in compliance with privacy regulations.</p>
+          <p>If you have any questions or believe this was a mistake, please contact LocoVend support through the app.</p>
+        </div>
+        <div style="background-color: #f3f4f6; padding: 16px; text-align: center; font-size: 12px; color: #6b7280; border-top: 1px solid #e5e7eb;">
+          LocoVend Katsina &bull; Hyperlocal Commerce &bull; Nigeria
+        </div>
+      </div>
+    </body>
+    </html>
+  `;
+  try {
+    await sendEmailViaBrevo(removed.email, removed.name, emailSubject, emailHtml);
+  } catch (err) {
+    console.error(`[Delete User Email Error] ${err.message}`);
+  }
+
   return res.json({ success: true, message: `User ${removed.email} deleted successfully.`, user: removed });
 });
 
@@ -814,9 +991,16 @@ app.get('/api/admin/vendors', (req, res) => {
 
   const vendorsList = db.vendors.map(v => {
     // Orders for this vendor
-    const vendorOrders = db.orders.filter(o => o.vendorId === v.id || o.vendorName === v.name);
+    const vId = (v.id || "").toLowerCase().trim();
+    const vName = (v.name || "").toLowerCase().trim();
+    const vOwner = (v.ownerEmail || "").toLowerCase().trim();
+    const vendorOrders = (db.orders || []).filter(o =>
+      (o.vendorId && (o.vendorId.toLowerCase().trim() === vId || o.vendorId.toLowerCase().trim() === vOwner)) ||
+      (o.vendorName && vName && o.vendorName.toLowerCase().trim() === vName) ||
+      (o.vendorEmail && vOwner && o.vendorEmail.toLowerCase().trim() === vOwner)
+    );
     const totalSalesMade = vendorOrders.length;
-    const totalRevenue = vendorOrders.reduce((sum, o) => sum + (o.total || 0), 0);
+    const totalRevenue = vendorOrders.reduce((sum, o) => sum + (Number(o.total) || Number(o.totalPrice) || Number(o.totalAmount) || Number(o.amount) || 0), 0);
 
     // Products by this vendor
     const vendorProducts = db.products.filter(p => p.vendorId === v.id);
@@ -837,11 +1021,20 @@ app.get('/api/admin/vendors', (req, res) => {
       category: v.category,
       area: v.area,
       address: v.address,
+      logoUri: v.logoUri || v.logoUrl || null,
+      logoUrl: v.logoUrl || v.logoUri || null,
       status: v.status,
+      isOpen: v.isOpen !== false,
       rating: v.rating || 5.0,
       reviewsCount: v.reviewsCount || 0,
       totalSalesMade,
       totalRevenue,
+      totalSales: totalSalesMade,
+      totalSalesCount: totalSalesMade,
+      totalSalesAmount: totalRevenue,
+      sales: totalRevenue,
+      salesCount: totalSalesMade,
+      revenue: totalRevenue,
       totalProducts,
       totalProductsAvailable,
       complaintsCount: vendorComplaints.length,
@@ -927,8 +1120,11 @@ app.patch('/api/admin/vendors/:id/pioneer', (req, res) => {
 /**
  * Ban or unban a vendor store
  */
-app.post('/api/admin/vendors/:id/ban', (req, res) => {
-  const { type, reason, explanation, durationDays, adminEmail } = req.body;
+app.all(['/api/admin/vendors/:id/ban', '/api/vendors/:id/ban', '/api/admin/vendors/:id/status', '/api/vendors/:id/status'], (req, res, next) => {
+  if (req.method !== 'POST' && req.method !== 'PATCH' && req.method !== 'PUT') {
+    return next();
+  }
+  const { type, banType, isBanned, reason, explanation, durationDays, adminEmail, status } = req.body || {};
   const db = readDb();
   const query = req.params.id.toLowerCase().trim();
 
@@ -949,11 +1145,14 @@ app.post('/api/admin/vendors/:id/ban', (req, res) => {
   }
 
   const storeName = vendor?.name || appMatch?.name || "Vendor Store";
-  const ownerEmail = (vendor?.ownerEmail || appMatch?.ownerEmail || "").toLowerCase();
+  const rawBanType = type || banType;
+  const isExplicitUnban = isBanned === false || rawBanType === "none" || rawBanType === "unban" || req.body?.action === "unban" || req.body?.unban === true || (status && (status.toLowerCase() === "active" || status.toLowerCase() === "approved"));
+  const shouldUnban = isExplicitUnban && !isBanned;
 
-  if (type === "none" || !type) {
+  if (shouldUnban) {
     if (vendor) {
       vendor.isBanned = false;
+      vendor.status = "Active";
       vendor.banType = "none";
       vendor.banReason = "";
       vendor.banExplanation = "";
@@ -962,6 +1161,7 @@ app.post('/api/admin/vendors/:id/ban', (req, res) => {
     }
     if (appMatch) {
       appMatch.isBanned = false;
+      appMatch.status = "Active";
       appMatch.banType = "none";
       appMatch.banReason = "";
       appMatch.banExplanation = "";
@@ -969,13 +1169,15 @@ app.post('/api/admin/vendors/:id/ban', (req, res) => {
     }
     logAdminAction(adminEmail, "VENDOR_STORE_UNBANNED", `Unbanned vendor store "${storeName}"`);
   } else {
-    const banExpiresAt = type === "temporary" && durationDays
-      ? Date.now() + durationDays * 24 * 60 * 60 * 1000
+    const resolvedType = (rawBanType === "temporary" || durationDays) ? "temporary" : "permanent";
+    const banExpiresAt = resolvedType === "temporary" && durationDays
+      ? Date.now() + parseInt(durationDays, 10) * 24 * 60 * 60 * 1000
       : null;
 
     if (vendor) {
       vendor.isBanned = true;
-      vendor.banType = type; // "temporary" or "permanent"
+      vendor.status = "Banned";
+      vendor.banType = resolvedType;
       vendor.banReason = reason || "Policy violation";
       vendor.banExplanation = explanation || "";
       vendor.banExpiresAt = banExpiresAt;
@@ -984,17 +1186,145 @@ app.post('/api/admin/vendors/:id/ban', (req, res) => {
 
     if (appMatch) {
       appMatch.isBanned = true;
-      appMatch.banType = type;
+      appMatch.status = "Banned";
+      appMatch.banType = resolvedType;
       appMatch.banReason = reason || "Policy violation";
       appMatch.banExplanation = explanation || "";
       appMatch.banExpiresAt = banExpiresAt;
     }
 
-    logAdminAction(adminEmail, "VENDOR_STORE_BANNED", `Banned vendor store "${storeName}" (${type}). Reason: ${reason}. Exp: ${explanation}`);
+    logAdminAction(adminEmail, "VENDOR_STORE_BANNED", `Banned vendor store "${storeName}" (${resolvedType}). Reason: ${reason}. Exp: ${explanation}`);
   }
 
   writeDb(db);
   return res.json({ success: true, message: "Vendor ban status updated.", vendor, application: appMatch });
+});
+
+/**
+ * General Vendor Update (Admin & Mobile - handles open toggle, ban toggle, status update, profile edits)
+ */
+app.all(['/api/admin/vendors/:id', '/api/vendors/:id'], (req, res, next) => {
+  if (req.method !== 'PATCH' && req.method !== 'PUT') {
+    return next();
+  }
+  const db = readDb();
+  const query = req.params.id.toLowerCase().trim();
+  const vendor = db.vendors.find(v =>
+    v.id?.toLowerCase() === query ||
+    v.ownerEmail?.toLowerCase() === query ||
+    v.name?.toLowerCase() === query
+  );
+  const appMatch = db.vendorApplications.find(a =>
+    a.id?.toLowerCase() === query ||
+    a.ownerEmail?.toLowerCase() === query ||
+    a.name?.toLowerCase() === query
+  );
+
+  if (!vendor && !appMatch) {
+    return res.status(404).json({ success: false, message: "Vendor not found." });
+  }
+
+  const { isOpen, isBanned, status, isVerified, isPioneerVendor, name, category, phone, area, address, adminEmail, reason, explanation, banType } = req.body || {};
+
+  if (isOpen !== undefined) {
+    if (vendor) vendor.isOpen = Boolean(isOpen);
+    if (appMatch) appMatch.isOpen = Boolean(isOpen);
+  }
+  if (isVerified !== undefined && vendor) {
+    vendor.isVerified = Boolean(isVerified);
+  }
+  if (isPioneerVendor !== undefined && vendor) {
+    vendor.isPioneerVendor = Boolean(isPioneerVendor);
+  }
+  if (name && vendor) vendor.name = name;
+  if (category && vendor) vendor.category = category;
+  if (phone && vendor) vendor.phone = phone;
+  if (area && vendor) vendor.area = area;
+  if (address && vendor) vendor.address = address;
+
+  if (isBanned === true || status === "Banned" || status === "banned" || req.body?.banned === true) {
+    if (vendor) {
+      vendor.isBanned = true;
+      vendor.status = "Banned";
+      vendor.isOpen = false;
+      vendor.banType = banType || "permanent";
+      vendor.banReason = reason || "Policy violation";
+      vendor.banExplanation = explanation || "";
+    }
+    if (appMatch) {
+      appMatch.isBanned = true;
+      appMatch.status = "Banned";
+      appMatch.banType = banType || "permanent";
+      appMatch.banReason = reason || "Policy violation";
+      appMatch.banExplanation = explanation || "";
+    }
+    logAdminAction(adminEmail, "VENDOR_STORE_BANNED", `Banned vendor "${vendor?.name || appMatch?.name}"`);
+  } else if (isBanned === false || status === "Active" || status === "active" || req.body?.unban === true) {
+    if (vendor) {
+      vendor.isBanned = false;
+      vendor.status = "Active";
+      vendor.banType = "none";
+      vendor.banReason = "";
+      vendor.banExplanation = "";
+      vendor.banExpiresAt = null;
+      vendor.isOpen = true;
+    }
+    if (appMatch) {
+      appMatch.isBanned = false;
+      appMatch.status = "Active";
+      appMatch.banType = "none";
+      appMatch.banReason = "";
+      appMatch.banExplanation = "";
+      appMatch.banExpiresAt = null;
+    }
+    logAdminAction(adminEmail, "VENDOR_STORE_UNBANNED", `Unbanned vendor "${vendor?.name || appMatch?.name}"`);
+  }
+
+  writeDb(db);
+  return res.json({ success: true, message: "Vendor updated successfully.", vendor, application: appMatch });
+});
+
+/**
+ * Toggle or update vendor store open for orders status
+ * Aliases all admin and vendor URLs so toggle never fails in admin site
+ */
+app.all([
+  '/api/admin/vendors/:id/open',
+  '/api/admin/vendors/:id/toggle-open',
+  '/api/admin/vendors/:id/status/open',
+  '/api/vendors/:id/open',
+  '/api/vendors/:id/toggle-open',
+  '/api/vendor/store/open',
+  '/api/vendors/open'
+], (req, res) => {
+  const db = readDb();
+  const idOrEmail = (req.params.id || req.body.vendorId || req.body.id || req.body.email || req.body.ownerEmail || "").toLowerCase().trim();
+  const isOpen = req.body.isOpen !== undefined ? Boolean(req.body.isOpen) : (req.body.open !== undefined ? Boolean(req.body.open) : true);
+
+  const vendor = db.vendors.find(v =>
+    v.id?.toLowerCase() === idOrEmail ||
+    v.ownerEmail?.toLowerCase() === idOrEmail ||
+    v.name?.toLowerCase() === idOrEmail
+  );
+
+  if (vendor) {
+    vendor.isOpen = isOpen;
+    writeDb(db);
+    return res.json({ success: true, isOpen: vendor.isOpen, vendor });
+  }
+
+  const appMatch = db.vendorApplications.find(a =>
+    a.id?.toLowerCase() === idOrEmail ||
+    a.ownerEmail?.toLowerCase() === idOrEmail ||
+    a.name?.toLowerCase() === idOrEmail
+  );
+  if (appMatch) {
+    appMatch.isOpen = isOpen;
+    writeDb(db);
+    return res.json({ success: true, isOpen: appMatch.isOpen, application: appMatch });
+  }
+
+  return res.status(404).json({ success: false, message: "Vendor store not found." });
 });
 
 /**
@@ -1189,9 +1519,39 @@ function generate6CharStoreId() {
 /**
  * Get all Store IDs (Admin)
  */
-app.get(['/api/admin/store-ids', '/api/admin/store-id', '/api/store-ids'], (req, res) => {
+app.get(['/api/admin/store-ids', '/api/admin/store-id', '/api/admin/storeids', '/api/admin/store_ids', '/api/store-ids', '/api/storeids', '/api/store_ids'], (req, res) => {
   const db = readDb();
   if (!db.storeIds) db.storeIds = [];
+  let updatedAny = false;
+  db.storeIds.forEach(s => {
+    const sEmail = (s.accountEmail || s.email || "").toLowerCase().trim();
+    if (s.isRedeemed) {
+      if (s.status !== "used") {
+        s.status = "used";
+        updatedAny = true;
+      }
+    } else {
+      const matchVendor = (db.vendors || []).find(v => {
+        const vEmail = (v.ownerEmail || v.email || "").toLowerCase().trim();
+        return (vEmail === sEmail) && (v.status === 'Active' || v.status === 'active' || v.status === 'Approved');
+      });
+      const matchApp = (db.vendorApplications || []).find(a => {
+        const aEmail = (a.ownerEmail || a.email || "").toLowerCase().trim();
+        return (aEmail === sEmail) && (a.isRegistrationFeePaid || a.status === 'Active' || a.status === 'Approved');
+      });
+      if (matchVendor || matchApp) {
+        s.status = "used";
+        s.isRedeemed = true;
+        updatedAny = true;
+      } else if (s.status === "revoked") {
+        s.status = "active";
+        updatedAny = true;
+      }
+    }
+  });
+  if (updatedAny) {
+    writeDb(db);
+  }
   return res.json(db.storeIds);
 });
 
@@ -1415,9 +1775,9 @@ app.delete('/api/admin/suggestions/:id', (req, res) => {
 /**
  * Get all admin login accounts and last login timestamps
  */
-app.get('/api/admin/admins', (req, res) => {
+app.get(['/api/admin/admins', '/api/admin/admin', '/api/admins', '/api/admin/accounts'], (req, res) => {
   const db = readDb();
-  const safeAdmins = db.admins.map(a => ({
+  const safeAdmins = (db.admins || []).map(a => ({
     id: a.id,
     name: a.name,
     email: a.email,
@@ -1434,7 +1794,7 @@ app.get('/api/admin/admins', (req, res) => {
 /**
  * Create a new admin account
  */
-app.post('/api/admin/admins', (req, res) => {
+app.post('/api/admin/admins', async (req, res) => {
   const { name, email, password, adminEmail } = req.body;
   if (!name || !email || !password) {
     return res.status(400).json({ success: false, message: "Name, email, and password are required." });
@@ -1447,11 +1807,17 @@ app.post('/api/admin/admins', (req, res) => {
     return res.status(409).json({ success: false, message: "An admin account with this email already exists." });
   }
 
+  let credentials;
+  try {
+    credentials = await hashPassword(password.trim());
+  } catch (error) {
+    return reportPasswordOperationError(res, error);
+  }
   const newAdmin = {
     id: `adm_${uuidv4().substring(0, 8)}`,
     name: name.trim(),
     email: cleanEmail,
-    password: password.trim(),
+    ...credentials,
     role: "Admin",
     isSuperAdmin: false,
     isDeletable: true,
@@ -1481,7 +1847,7 @@ app.post('/api/admin/admins', (req, res) => {
 /**
  * Edit an admin account (Protected: Cannot edit default superadmin)
  */
-app.put('/api/admin/admins/:id', (req, res) => {
+app.put('/api/admin/admins/:id', async (req, res) => {
   const { name, email, password, adminEmail } = req.body;
   const db = readDb();
   const admin = db.admins.find(a => a.id === req.params.id);
@@ -1491,16 +1857,26 @@ app.put('/api/admin/admins/:id', (req, res) => {
   }
 
   // Immutable check for default Super Admin
-  if (admin.isSuperAdmin || admin.email.toLowerCase() === "khaleelktn@gmail.com") {
+  if (admin.isSuperAdmin || admin.isEditable === false || admin.isDeletable === false) {
     return res.status(403).json({
       success: false,
-      message: "Permission denied: The default Super Admin credentials (khaleelktn@gmail.com) are permanent and cannot be edited."
+      message: "Permission denied: The superadmin account cannot be edited."
     });
   }
 
   if (name) admin.name = name.trim();
   if (email) admin.email = email.toLowerCase().trim();
-  if (password) admin.password = password.trim();
+  if (password) {
+    let credentials;
+    try {
+      credentials = await hashPassword(password.trim());
+    } catch (error) {
+      return reportPasswordOperationError(res, error);
+    }
+    admin.passwordHash = credentials.passwordHash;
+    admin.passwordSalt = credentials.passwordSalt;
+    delete admin.password;
+  }
 
   writeDb(db);
   logAdminAction(adminEmail, "ADMIN_UPDATED", `Updated admin account ${admin.email}`);
@@ -1531,10 +1907,10 @@ app.delete('/api/admin/admins/:id', (req, res) => {
   }
 
   // Immutable check for default Super Admin
-  if (admin.isSuperAdmin || admin.email.toLowerCase() === "khaleelktn@gmail.com") {
+  if (admin.isSuperAdmin || admin.isEditable === false || admin.isDeletable === false) {
     return res.status(403).json({
       success: false,
-      message: "Permission denied: The default Super Admin account (khaleelktn@gmail.com) is permanent and cannot be deleted."
+      message: "Permission denied: The superadmin account cannot be deleted."
     });
   }
 
@@ -1561,15 +1937,15 @@ app.get('/api/admin/logs', (req, res) => {
  */
 app.get('/api/admin/system/status', (req, res) => {
   const db = readDb();
+  const healthy = Boolean(_databaseStore) && !_databaseFailure;
   return res.json({
-    status: "healthy",
+    status: healthy ? "healthy" : "degraded",
     uptimeSeconds: Math.floor(process.uptime()),
     timestamp: Date.now(),
     persistence: {
-      dbFileExists: fs.existsSync(DB_FILE),
-      backup1Exists: fs.existsSync(DB_BACKUP_1),
-      backup2Exists: fs.existsSync(DB_BACKUP_2),
-      dataDir: DATA_DIR
+      provider: "postgresql",
+      connected: healthy,
+      revision: _databaseRevision
     },
     counts: {
       users: (db.users || []).length,
@@ -1859,6 +2235,18 @@ app.get('/api/vendors/status/:id', (req, res) => {
 app.get('/api/users/status/:id', (req, res) => {
   const db = readDb();
   const query = req.params.id.toLowerCase().trim();
+
+  // Check if account was explicitly deleted by administration
+  if (db.deletedUserEmails && Array.isArray(db.deletedUserEmails) && db.deletedUserEmails.includes(query)) {
+    return res.json({
+      success: false,
+      isDeleted: true,
+      status: "DELETED",
+      isBanned: false,
+      message: "This account has been deleted by platform administration."
+    });
+  }
+
   const user = db.users.find(u => u.id?.toLowerCase() === query || u.email?.toLowerCase() === query);
 
   if (!user) {
@@ -2042,34 +2430,46 @@ app.post('/api/products', (req, res) => {
 });
 
 // Bulk synchronization & database self-healing endpoint
-app.post('/api/sync/bulk', (req, res) => {
+app.post('/api/sync/bulk', async (req, res) => {
   const { users, vendors, vendorApplications, products } = req.body;
   const db = readDb();
   let updated = false;
 
   if (Array.isArray(users)) {
-    users.forEach(u => {
-      if (u.email && !db.users.some(existing => existing.email.toLowerCase() === u.email.toLowerCase())) {
-        db.users.push({
-          id: u.id || `usr_${uuidv4().substring(0, 8)}`,
-          name: u.name,
-          email: u.email.toLowerCase().trim(),
-          phone: u.phone || "",
-          location: u.location || "Katsina Central",
-          address: u.address || "",
-          password: u.password || "google_oauth_user",
-          role: u.role || "Customer",
-          isBanned: false,
-          banType: "none",
-          banReason: "",
-          banExplanation: "",
-          banExpiresAt: null,
-          bannedAt: null,
-          createdAt: u.createdAt || Date.now()
-        });
-        updated = true;
+    const newUsers = [];
+    try {
+      for (const u of users) {
+        if (u.email && !db.users.some(existing => existing.email.toLowerCase() === u.email.toLowerCase())) {
+          const password = typeof u.password === 'string' && u.password
+            ? u.password
+            : crypto.randomBytes(32).toString('hex');
+          const credentials = await hashPassword(password);
+          newUsers.push({
+            id: u.id || `usr_${uuidv4().substring(0, 8)}`,
+            name: u.name,
+            email: u.email.toLowerCase().trim(),
+            phone: u.phone || "",
+            location: u.location || "Katsina Central",
+            address: u.address || "",
+            ...credentials,
+            role: u.role || "Customer",
+            isBanned: false,
+            banType: "none",
+            banReason: "",
+            banExplanation: "",
+            banExpiresAt: null,
+            bannedAt: null,
+            createdAt: u.createdAt || Date.now()
+          });
+        }
       }
-    });
+    } catch (error) {
+      return reportPasswordOperationError(res, error);
+    }
+    if (newUsers.length > 0) {
+      db.users.push(...newUsers);
+      updated = true;
+    }
   }
 
   if (Array.isArray(vendors)) {
@@ -2138,7 +2538,12 @@ app.patch('/api/products/:id/stock', (req, res) => {
 
 app.delete('/api/products/:id', (req, res) => {
   const db = readDb();
-  const index = db.products.findIndex(p => p.id === req.params.id);
+  const targetId = (req.params.id || "").trim();
+  const index = db.products.findIndex(p =>
+    p.id === targetId ||
+    p.id?.toLowerCase() === targetId.toLowerCase() ||
+    (p.name && p.name.toLowerCase().trim() === targetId.toLowerCase())
+  );
   if (index === -1) {
     return res.status(404).json({ success: false, message: "Product not found." });
   }
@@ -2149,9 +2554,10 @@ app.delete('/api/products/:id', (req, res) => {
 
 // Orders
 app.post('/api/orders', (req, res) => {
-  const { userId, customerName, customerEmail, customerPhone, deliveryAddress, vendorId, vendorName, items, total, paymentMethod } = req.body;
+  const { userId, customerName, customerEmail, customerPhone, deliveryAddress, vendorId, vendorName, items, total, totalPrice, totalAmount, amount, paymentMethod } = req.body || {};
+  const finalTotal = Number(total !== undefined ? total : (totalPrice !== undefined ? totalPrice : (totalAmount !== undefined ? totalAmount : (amount || 0))));
 
-  if (!items || !items.length || !total) {
+  if (!items || !items.length || !finalTotal) {
     return res.status(400).json({ success: false, message: "items and total are required." });
   }
 
@@ -2175,23 +2581,37 @@ app.post('/api/orders', (req, res) => {
     }
   }
 
+  let resolvedVendorId = vendorId || "";
+  let resolvedVendorName = vendorName || "";
+
+  if (!resolvedVendorId && Array.isArray(items) && items.length > 0) {
+    resolvedVendorId = items[0].vendorId || items[0].product?.vendorId || "";
+  }
+  if (!resolvedVendorName && Array.isArray(items) && items.length > 0) {
+    resolvedVendorName = items[0].vendorName || items[0].product?.vendorName || "";
+  }
+
   const order = {
     id: orderId,
     userId: userId || null,
     customerName: customerName || "Customer",
-    customerEmail: customerEmail || "",
+    customerEmail: (customerEmail || "").trim().toLowerCase(),
     customerPhone: customerPhone || "",
     deliveryAddress: deliveryAddress || "Katsina Central",
-    vendorId: vendorId || "",
-    vendorName: vendorName || "",
+    vendorId: resolvedVendorId,
+    vendorName: resolvedVendorName,
     items,
-    total: Number(total),
+    total: finalTotal,
+    totalPrice: finalTotal,
+    totalAmount: finalTotal,
+    amount: finalTotal,
     paymentMethod: paymentMethod || "Cash on Delivery",
     status: "Pending",
     createdAt: Date.now()
   };
 
-  db.orders.push(order);
+  if (!db.orders) db.orders = [];
+  db.orders.unshift(order);
   writeDb(db);
 
   return res.status(201).json({ success: true, orderId: order.id, order });
@@ -2204,6 +2624,9 @@ app.post('/api/orders', (req, res) => {
  */
 app.post('/api/payments/paystack/initialize', async (req, res) => {
   const { email, amount, metadata, callbackUrl } = req.body;
+  if (!PAYSTACK_SECRET_KEY) {
+    return res.status(503).json({ success: false, message: "Payment processing is not configured." });
+  }
   if (!email || !amount) {
     return res.status(400).json({ success: false, message: "email and amount (in NGN) are required." });
   }
@@ -2249,6 +2672,9 @@ app.post('/api/payments/paystack/initialize', async (req, res) => {
  */
 app.get('/api/payments/paystack/verify/:reference', async (req, res) => {
   const { reference } = req.params;
+  if (!PAYSTACK_SECRET_KEY) {
+    return res.status(503).json({ success: false, message: "Payment processing is not configured." });
+  }
   if (!reference) {
     return res.status(400).json({ success: false, message: "Reference is required." });
   }
@@ -2315,9 +2741,32 @@ app.get('/api/payments/paystack/verify/:reference', async (req, res) => {
 
 app.get('/api/orders', (req, res) => {
   const db = readDb();
-  let list = db.orders;
-  if (req.query.vendorId) {
-    list = list.filter(o => o.vendorId === req.query.vendorId);
+  let list = db.orders || [];
+  const vendorQuery = (req.query.vendorId || req.query.email || req.query.ownerEmail || "").toLowerCase().trim();
+  if (vendorQuery) {
+    const matchingVendor = (db.vendors || []).find(v =>
+      v.id?.toLowerCase() === vendorQuery ||
+      v.ownerEmail?.toLowerCase() === vendorQuery ||
+      v.name?.toLowerCase() === vendorQuery
+    );
+    const validIds = new Set([vendorQuery]);
+    if (matchingVendor) {
+      if (matchingVendor.id) validIds.add(matchingVendor.id.toLowerCase());
+      if (matchingVendor.ownerEmail) validIds.add(matchingVendor.ownerEmail.toLowerCase());
+      if (matchingVendor.name) validIds.add(matchingVendor.name.toLowerCase());
+    }
+    list = list.filter(o =>
+      validIds.has(o.vendorId?.toLowerCase()) ||
+      validIds.has(o.vendorName?.toLowerCase()) ||
+      (o.vendorEmail && validIds.has(o.vendorEmail.toLowerCase())) ||
+      (Array.isArray(o.items) && o.items.some(item =>
+        validIds.has(item.vendorId?.toLowerCase()) || validIds.has(item.vendorName?.toLowerCase())
+      ))
+    );
+  }
+  if (req.query.customerEmail) {
+    const ce = req.query.customerEmail.toLowerCase().trim();
+    list = list.filter(o => o.customerEmail?.toLowerCase() === ce || (o.email && o.email.toLowerCase() === ce));
   }
   return res.json(list);
 });
@@ -2328,14 +2777,17 @@ app.get('/api/orders/user/:email', (req, res) => {
   return res.json(userOrders);
 });
 
-app.patch('/api/orders/:id/status', (req, res) => {
+app.all(['/api/orders/:id/status', '/api/orders/:id'], (req, res, next) => {
+  if (req.method !== 'PATCH' && req.method !== 'PUT' && req.method !== 'POST') {
+    return next();
+  }
   const { status } = req.body;
   const db = readDb();
   const order = db.orders.find(o => o.id === req.params.id);
   if (!order) {
     return res.status(404).json({ success: false, message: "Order not found." });
   }
-  order.status = status;
+  if (status) order.status = status;
   writeDb(db);
   return res.json(order);
 });
@@ -2430,6 +2882,10 @@ app.get('/api/admin/overview', (req, res) => {
     pendingApplications: db.vendorApplications.filter(a => a.status === "PendingReview").length,
     totalProducts: db.products.length,
     totalOrders: db.orders.length,
+    totalAdmins: (db.admins || []).length,
+    adminsCount: (db.admins || []).length,
+    totalStoreIds: (db.storeIds || []).length,
+    storeIdsCount: (db.storeIds || []).length,
     totalComplaints: db.complaints.length,
     totalReports: db.reports.length,
     totalSuggestions: db.suggestions.length,
@@ -2437,12 +2893,43 @@ app.get('/api/admin/overview', (req, res) => {
   });
 });
 
-// Start listening
-app.listen(PORT, () => {
-  console.log(`=================================================`);
-  console.log(`  LocoVend Master API Server Running on port ${PORT}`);
-  console.log(`  Master API Key: ${MASTER_API_KEY}`);
-  console.log(`  Super Admin: khaleelktn@gmail.com`);
-  console.log(`  Public Documentation: http://localhost:${PORT}/api/docs`);
-  console.log(`=================================================`);
+async function startServer() {
+  if (!MASTER_API_KEY) {
+    throw new Error('API_KEY must be configured before starting the API.');
+  }
+
+  _databaseStore = new PostgresStore(process.env.DATABASE_URL);
+  try {
+    const snapshot = await _databaseStore.load();
+    if (snapshot.data.admins.length === 0) {
+      throw new Error('PostgreSQL has no admin accounts; import a verified snapshot before starting the API.');
+    }
+
+    _memoryDb = snapshot.data;
+    _databaseRevision = snapshot.revision;
+  } catch (error) {
+    await _databaseStore.close();
+    _databaseStore = null;
+    throw error;
+  }
+
+  const server = app.listen(PORT, () => {
+    console.log(`LocoVend API is listening on port ${PORT} with PostgreSQL persistence.`);
+  });
+
+  const shutdown = () => {
+    server.close(() => {
+      _databaseStore.close().catch(error => {
+        console.error('PostgreSQL shutdown failed:', error.message);
+        process.exitCode = 1;
+      });
+    });
+  };
+  process.once('SIGINT', shutdown);
+  process.once('SIGTERM', shutdown);
+}
+
+startServer().catch(error => {
+  console.error('LocoVend API startup failed:', error.message);
+  process.exit(1);
 });
